@@ -36,16 +36,12 @@ class RolloutConfig:
     device: str = "cuda"
     max_episodes: int = 5
     max_steps_per_episode: int = 10000
-    n_action_steps: int = 30
-    temporal_ensemble_coeff: float | None = None
     reset_to_pose: bool = True
 
 
 @dataclass
 class DaggerConfig:
     device: str = "cuda"
-    n_action_steps: int = 30
-    temporal_ensemble_coeff: float | None = None
     reset_to_pose: bool = True
     max_rewind_s: float = 15.0
     rewind_speed: float = 1.0

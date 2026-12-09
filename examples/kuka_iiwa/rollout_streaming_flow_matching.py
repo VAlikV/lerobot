@@ -1,8 +1,4 @@
-"""Execute SFP on KUKA with one integrated action per control tick.
-
-This script connects hardware only from main(). For offline replay use --dry-run;
-that path loads recorded observations and never constructs a robot or camera.
-"""
+"""Execute SFP on KUKA with one integrated action per control tick."""
 
 import argparse
 import json
@@ -11,6 +7,7 @@ import math
 import time
 from pathlib import Path
 
+import draccus
 import torch
 
 from lerobot.common.control_utils import follower_smooth_move_to
@@ -24,11 +21,8 @@ from lerobot.processor import RobotProcessorPipeline
 from lerobot.processor.converters import robot_action_to_transition, transition_to_robot_action
 from lerobot.robots.kuka_iiwa.robot_kinematic_processor import KukaJointBoundsAndSafety
 from lerobot.utils.robot_utils import precise_sleep
-
-MODEL_PATH = "outputs/kuka_streaming_flow_matching/checkpoints/last/pretrained_model_ema"
-DATASET_ID = "local/kuka_sfp"
-CONFIG_PATH = Path(__file__).parent / "configs/record_rollout_config.json"
-RESET_DURATION_S = 3.0
+from record_config import RecordingConfig
+from lerobot.robots.kuka_iiwa import KukaIiwa
 
 
 def make_safety_pipeline(joint_offset_deg: float = 2.0) -> RobotProcessorPipeline:
@@ -40,10 +34,12 @@ def make_safety_pipeline(joint_offset_deg: float = 2.0) -> RobotProcessorPipelin
 
 
 def predict_robot_action(policy, preprocessor, postprocessor, frame, features, safety):
-    """Shared hardware/replay path: processors -> streaming tick -> physical action."""
+    # Predict one action and check that all its values are finite.
     action = postprocessor(policy.select_action(preprocessor(frame)))
+    
     if not torch.isfinite(action).all():
         raise ValueError("SFP produced a non-finite robot action")
+
     command = make_robot_action(action, features)
     return safety(command)
 
@@ -63,41 +59,48 @@ def validate_kuka_contract(policy, metadata) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default=MODEL_PATH)
-    parser.add_argument("--dataset", default=DATASET_ID)
-    parser.add_argument("--dataset-root", default=None)
-    parser.add_argument("--config", type=Path, default=CONFIG_PATH)
-    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--n-action-steps", type=int, default=None, help="1 = fresh feedback every tick")
     parser.add_argument("--integration-steps-per-action", type=int, default=None)
-    parser.add_argument("--episodes", type=int, default=5)
-    parser.add_argument("--max-steps", type=int, default=1000)
     parser.add_argument("--dry-run", action="store_true", help="Replay dataset; do not connect hardware")
     args = parser.parse_args()
-    if args.episodes < 1 or args.max_steps < 1:
-        parser.error("episodes and max-steps must be positive")
-    metadata = LeRobotDatasetMetadata(args.dataset, root=args.dataset_root)
+
+    with args.config.open() as f:
+        recording = draccus.decode(RecordingConfig, json.load(f))
+    max_steps = recording.rollout.max_steps_per_episode
+    if recording.rollout.max_episodes < 1 or max_steps < 1:
+        parser.error("rollout.max_episodes and rollout.max_steps_per_episode must be positive")
+
+    # Load the dataset metadata and configure the pretrained policy.
+    metadata = LeRobotDatasetMetadata(args.dataset)
     policy = StreamingFlowMatchingPolicy.from_pretrained(
-        args.model, cli_overrides=[f"--device={args.device}"]
+        args.model, cli_overrides=[f"--device={recording.rollout.device}"]
     )
-    policy.config.device = args.device
     if args.n_action_steps is not None:
         policy.config.n_action_steps = args.n_action_steps
     if args.integration_steps_per_action is not None:
         policy.config.integration_steps_per_action = args.integration_steps_per_action
     policy.config.__post_init__()
+    device = policy.config.device
     validate_kuka_contract(policy, metadata)
-    policy.to(args.device).eval()
+    policy.to(device).eval()
+
+    # Set up policy processors and pipelines
     pre, post = make_pre_post_processors(
         policy.config,
         pretrained_path=args.model,
-        preprocessor_overrides={"device_processor": {"device": args.device}},
+        preprocessor_overrides={"device_processor": {"device": device}},
     )
     safety = make_safety_pipeline()
+
+    # Dry run mode
     if args.dry_run:
-        dataset = LeRobotDataset(args.dataset, root=args.dataset_root)
+        dataset = LeRobotDataset(args.dataset)
         last_episode = None
-        for i in range(min(len(dataset), args.max_steps)):
+
+        for i in range(min(len(dataset), max_steps)):
             sample = dataset[i]
             episode = int(sample["episode_index"])
             if episode != last_episode:
@@ -105,21 +108,13 @@ def main() -> None:
                 pre.reset()
                 post.reset()
                 last_episode = episode
+
             frame = {key: sample[key].unsqueeze(0) for key in policy.config.input_features}
             command = predict_robot_action(policy, pre, post, frame, metadata.features, safety)
             if i % 30 == 0:
                 print(f"frame={i} command={command}")
         return
 
-    # Importing these modules does not connect hardware. Construction/connect happen
-    # only on the explicitly selected hardware path, after all model checks pass.
-    import draccus
-    from record_config import RecordingConfig
-
-    from lerobot.robots.kuka_iiwa import KukaIiwa
-
-    with args.config.open() as f:
-        recording = draccus.decode(RecordingConfig, json.load(f))
     if recording.robot.use_task_space or not recording.robot.use_direct_joint_control:
         raise ValueError("SFP KUKA rollout requires direct absolute joint control")
     if recording.fps != metadata.fps:
@@ -128,6 +123,7 @@ def main() -> None:
         key.removeprefix("observation.images.") for key in policy.config.image_features
     }:
         raise ValueError("Robot cameras differ from checkpoint")
+
     safety = make_safety_pipeline(recording.pipeline.joint_offset_deg)
     follower = KukaIiwa(recording.robot)
     if list(follower.action_features) != policy.config.action_feature_names:
@@ -136,39 +132,48 @@ def main() -> None:
         k for k, value in follower.observation_features.items() if value is float
     ] != policy.config.state_feature_names:
         raise ValueError("Robot state order differs from checkpoint")
-    # reset to pose
+
     names = list(follower.action_features)
     pose = recording.dataset.reset_pose
     if len(pose) != len(names) or not all(math.isfinite(value) for value in pose):
         raise ValueError("dataset.reset_pose must contain eight finite values in robot action order")
     reset_target = dict(zip(names, pose, strict=True))
+
     period = 1 / metadata.fps
     try:
         follower.connect()
-        for episode in range(args.episodes):
+        for episode in range(recording.rollout.max_episodes):
+            # Move to the reset pose
             if reset_target is not None:
                 observation = follower.get_observation()
                 current = {name: observation[name] for name in follower.action_features}
-                follower_smooth_move_to(follower, current, reset_target, duration_s=RESET_DURATION_S)
-            # Begin a fresh flow from the measured pose after the reset movement.
+                follower_smooth_move_to(follower, current, reset_target, duration_s=3.0)
+
             policy.reset()
             pre.reset()
             post.reset()
             safety.reset()
-            for _ in range(args.max_steps):
+
+            for _ in range(max_steps):
                 start = time.perf_counter()
+
                 frame = build_inference_frame(
-                    observation=follower.get_observation(), ds_features=metadata.features, device=args.device
+                    observation=follower.get_observation(), ds_features=metadata.features, device=device
                 )
+
                 command = predict_robot_action(policy, pre, post, frame, metadata.features, safety)
                 follower.send_action(command)
+
                 elapsed = time.perf_counter() - start
                 if elapsed > period:
                     logging.warning("SFP control tick %.1f ms exceeds %.1f ms", elapsed * 1000, period * 1000)
                 precise_sleep(max(0, period - elapsed))
+
             print(f"Episode {episode + 1} finished")
+
     except KeyboardInterrupt:
         print("Stopping SFP rollout")
+
     finally:
         if follower.is_connected:
             follower.disconnect()

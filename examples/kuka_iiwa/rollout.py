@@ -40,6 +40,8 @@ def main() -> None:
     parser.add_argument("--config", required=True, help="Path to the JSON configuration.")
     parser.add_argument("--dataset-id", required=True, help="Dataset repo ID for policy features and statistics.")
     parser.add_argument("--model-id", required=True, help="Model repo ID or local checkpoint path.")
+    parser.add_argument("--steps", default=30, required=False, help="Number of executed action steps.")
+    parser.add_argument("--te-coeff", default=None, required=False, help="Temporal ensemble coefficient.")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -51,8 +53,8 @@ def main() -> None:
     dataset_metadata = LeRobotDatasetMetadata(args.dataset_id)
 
     policy_config = ACTConfig.from_pretrained(args.model_id)
-    policy_config.temporal_ensemble_coeff = cfg.rollout.temporal_ensemble_coeff
-    policy_config.n_action_steps = 1 if cfg.rollout.temporal_ensemble_coeff is not None else cfg.rollout.n_action_steps
+    policy_config.temporal_ensemble_coeff = args.te_coeff
+    policy_config.n_action_steps = 1 if args.te_coeff is not None else args.steps
     policy = ACTPolicy.from_pretrained(args.model_id, config=policy_config)
     policy.to(device)
     policy.eval()
@@ -129,7 +131,7 @@ def main() -> None:
 
                         with torch.no_grad():
                             action = policy.predict_action_chunk(observation)
-                        chunk = action[:, :cfg.rollout.n_action_steps]
+                        chunk = action[:, :args.steps]
                         chunk = postprocess(chunk)
                         action_queue.extend(chunk.squeeze(0))
                     

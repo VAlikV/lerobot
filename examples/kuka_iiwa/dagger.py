@@ -239,6 +239,7 @@ class KukaDAgger:
         policy_features: dict,
         events: DAggerEvents,
         device: torch.device,
+        n_action_steps,
     ) -> None:
         self.cfg = cfg
         self.fps = cfg.fps
@@ -256,6 +257,7 @@ class KukaDAgger:
         self.device = device
  
         self.use_relative_actions = policy.config.use_relative_actions
+        self.n_action_steps = n_action_steps
         self.action_queue: deque = deque()
         self.history: deque = deque(maxlen=max(1, int(cfg.dagger.max_rewind_s * self.fps)))
         self.last_action: dict | None = None
@@ -304,7 +306,7 @@ class KukaDAgger:
                 observation = self.preprocess(frame)
                 with torch.no_grad():
                     chunk = self.policy.predict_action_chunk(observation)
-                chunk = chunk[:, :self.cfg.dagger.n_action_steps]
+                chunk = chunk[:, :self.n_action_steps]
                 chunk = self.postprocess(chunk)
                 self.action_queue.extend(chunk.squeeze(0))
             action = self.action_queue.popleft().unsqueeze(0)
@@ -459,6 +461,8 @@ def main() -> None:
         "--policy-dataset-id", required=True, help="Source dataset repo ID for policy features and statistics."
     )
     parser.add_argument("--model-id", required=True, help="Model repo ID or local checkpoint path.")
+    parser.add_argument("--steps", default=30, required=False, help="Number of executed action steps.")
+    parser.add_argument("--te-coeff", default=None, required=False, help="Temporal ensemble coefficient.")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -494,8 +498,8 @@ def main() -> None:
     # policy
     policy_meta = LeRobotDatasetMetadata(args.policy_dataset_id)
     policy_config = ACTConfig.from_pretrained(args.model_id)
-    policy_config.temporal_ensemble_coeff = cfg.dagger.temporal_ensemble_coeff
-    policy_config.n_action_steps = 1 if cfg.dagger.temporal_ensemble_coeff is not None else cfg.dagger.n_action_steps
+    policy_config.temporal_ensemble_coeff = args.te_coeff
+    policy_config.n_action_steps = 1 if args.te_coeff is not None else args.steps
     policy = ACTPolicy.from_pretrained(args.model_id, config=policy_config)
     policy.to(device)
     policy.eval()
@@ -563,6 +567,7 @@ def main() -> None:
         policy_features=policy_meta.features,
         events=events,
         device=device,
+        n_action_steps=args.steps
     )
  
     try:
