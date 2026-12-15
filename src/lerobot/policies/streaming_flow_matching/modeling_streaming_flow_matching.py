@@ -14,7 +14,7 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 from .configuration_streaming_flow_matching import StreamingFlowMatchingConfig
 from .flow import sample_conditional_flow, sample_flow_time
 from .network import ObservationEncoder, StreamingVelocityNet
-from .processor_streaming_flow_matching import ANCHOR, VALID_INTERVALS
+from .processor_streaming_flow_matching import ANCHOR, USE_LAST_ACTION, VALID_INTERVALS
 
 
 @dataclass
@@ -47,13 +47,13 @@ class StreamingFlowMatchingPolicy(PreTrainedPolicy):
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
         trajectory = batch[ACTION]
         if trajectory.ndim != 3 or trajectory.shape[1] != self.config.horizon:
-            raise ValueError("SFP training requires a preprocessed measured trajectory")
+            raise ValueError("SFP training requires a preprocessed trajectory")
         valid = batch[VALID_INTERVALS]
         # Singleton episode tails cannot supply a derivative. Drop these rows rather
         # than inventing zero velocities or discarding all useful short windows.
         rows = valid.any(-1)
         if not rows.any():
-            raise ValueError("Batch has no valid measured trajectory intervals")
+            raise ValueError("Batch has no valid trajectory intervals")
         trajectory, valid = trajectory[rows], valid[rows]
         observations = {key: batch[key][rows] for key in (OBS_STATE, *self.config.image_features)}
         time = sample_flow_time(valid)
@@ -113,11 +113,16 @@ class StreamingFlowMatchingPolicy(PreTrainedPolicy):
         next_state = replace(state, sample=sample, steps=state.steps + 1)
         return sample[:, 0].clone(), next_state
 
+    def _anchor(self, batch: dict[str, Tensor], previous: FlowState | None) -> Tensor:
+        if self.config.imitation == "action" and previous is not None and batch.get(USE_LAST_ACTION, False):
+            return previous.sample[:, 0]
+        return batch[ANCHOR]
+
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs) -> Tensor:
         history = self._history(batch, update=True)
         if self._flow_state is None or self._flow_state.steps >= self.config.n_action_steps:
-            self._flow_state = self._start_flow(history, batch[ANCHOR])
+            self._flow_state = self._start_flow(history, self._anchor(batch, self._flow_state))
         action, self._flow_state = self._advance(self._flow_state)
         return action
 
@@ -134,7 +139,10 @@ class StreamingFlowMatchingPolicy(PreTrainedPolicy):
             actions = []
             for _ in range(self.config.n_action_steps):
                 if state is None or state.steps >= self.config.n_action_steps:
-                    state = self._start_flow(history, batch[ANCHOR])
+                    anchor = self._anchor(batch, state)
+                    if actions and self.config.imitation == "action":
+                        anchor = actions[-1]
+                    state = self._start_flow(history, anchor)
                 action, state = self._advance(state)
                 actions.append(action)
             return torch.stack(actions, 1)

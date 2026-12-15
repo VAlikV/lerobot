@@ -13,16 +13,12 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 @PreTrainedConfig.register_subclass("streaming_flow_matching")
 @dataclass
 class StreamingFlowMatchingConfig(PreTrainedConfig):
-    """State-imitation SFP. Time [0, 1] spans ``horizon - 1`` dataset intervals.
-
-    ``n_action_steps`` controls when observations/initial measured pose are refreshed;
-    actions are integrated and returned individually even when it is greater than one.
-    Names come from dataset metadata, and remain in the checkpoint for deployment.
-    """
 
     n_obs_steps: int = 2
     horizon: int = 16
     n_action_steps: int = 8
+    imitation: str = "state"
+    action_reset_from_state: bool = False
     variant: str = "deterministic"
     sigma: float = 0.1
     sigma1: float = 0.1
@@ -51,6 +47,10 @@ class StreamingFlowMatchingConfig(PreTrainedConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.imitation not in ("state", "action"):
+            raise ValueError("imitation must be state or action")
+        if self.action_reset_from_state and self.imitation != "action":
+            raise ValueError("action_reset_from_state requires action imitation")
         if self.variant not in ("deterministic", "stochastic"):
             raise ValueError("variant must be deterministic or stochastic")
         if self.horizon < 2 or not 1 <= self.n_action_steps < self.horizon:
@@ -81,7 +81,7 @@ class StreamingFlowMatchingConfig(PreTrainedConfig):
     @property
     def drop_n_last_frames(self) -> int:
         # The final frame has no measured successor and therefore no derivative.
-        return 1
+        return int(self.imitation == "state")
 
     @property
     def eval_drop_n_last_frames(self) -> int:
@@ -93,27 +93,41 @@ class StreamingFlowMatchingConfig(PreTrainedConfig):
 
     @property
     def state_observation_delta_indices(self) -> list[int]:
+        if self.imitation == "action":
+            return self.observation_delta_indices
         return list(range(1 - self.n_obs_steps, self.horizon))
 
     @property
-    def action_delta_indices(self) -> None:
+    def action_delta_indices(self) -> list[int] | None:
+        # One integration step advances from the previous command to action[t].
+        if self.imitation == "action":
+            return list(range(-1, self.horizon - 1))
         return None
 
     @property
     def reward_delta_indices(self) -> None:
         return None
 
-    @property
-    def state_action_indices(self) -> list[int]:
+    def _validate_names(self) -> None:
         if not self.state_feature_names or not self.action_feature_names:
             raise ValueError("State and action feature names are required from dataset metadata")
         if len(set(self.state_feature_names)) != len(self.state_feature_names) or len(
             set(self.action_feature_names)
         ) != len(self.action_feature_names):
             raise ValueError("State and action feature names must be unique")
+        if self.imitation == "action":
+            if self.action_reset_from_state and self.state_feature_names != self.action_feature_names:
+                raise ValueError("Absolute reset requires identical state and action feature order")
+            return
         missing = set(self.action_feature_names) - set(self.state_feature_names)
         if missing:
             raise ValueError(f"Measured state is missing action features: {sorted(missing)}")
+
+    @property
+    def state_action_indices(self) -> list[int]:
+        self._validate_names()
+        if self.imitation != "state":
+            raise ValueError("Recorded commands are independent of state indices")
         return [self.state_feature_names.index(name) for name in self.action_feature_names]
 
     def set_dataset_feature_metadata(self, features: dict[str, Any]) -> None:
@@ -129,15 +143,15 @@ class StreamingFlowMatchingConfig(PreTrainedConfig):
             raise ValueError("Dataset feature order differs from the pretrained SFP contract")
         self.state_feature_names = list(state_names)
         self.action_feature_names = list(action_names)
-        _ = self.state_action_indices
+        self._validate_names()
 
     def validate_dataset_metadata(self, metadata: Any, episodes: list[int] | None = None) -> None:
         if metadata.total_frames == 0 or metadata.total_episodes == 0:
             raise ValueError("Cannot train SFP on an empty dataset")
         self.set_dataset_feature_metadata(metadata.features)
-        # No valid velocity can be learned from a collection of singleton episodes.
+        # A first command has an explicit reset anchor even in a one-frame episode.
         selected = episodes if episodes is not None else range(metadata.total_episodes)
-        if not any(metadata.episodes[i]["length"] >= 2 for i in selected):
+        if not any(metadata.episodes[i]["length"] > self.drop_n_last_frames for i in selected):
             raise ValueError("Dataset has no valid two-frame trajectory intervals")
 
     def validate_features(self) -> None:
@@ -147,7 +161,7 @@ class StreamingFlowMatchingConfig(PreTrainedConfig):
             raise ValueError("state_feature_names must match observation.state dimension")
         if self.action_feature.shape != (len(self.action_feature_names or []),):
             raise ValueError("action_feature_names must match action dimension")
-        _ = self.state_action_indices
+        self._validate_names()
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(lr=self.optimizer_lr, weight_decay=self.optimizer_weight_decay)

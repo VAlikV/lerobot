@@ -1,4 +1,4 @@
-"""Split measured future targets from observation history before normalization."""
+"""Build SFP trajectories from measured states or recorded commands."""
 
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +14,7 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 from .configuration_streaming_flow_matching import StreamingFlowMatchingConfig
 
 ANCHOR = "sfp_anchor"
+USE_LAST_ACTION = "sfp_use_last_action"
 VALID_INTERVALS = "sfp_valid_intervals"
 
 
@@ -79,6 +80,60 @@ class MeasuredTrajectoryProcessorStep(ProcessorStep):
 
 
 @dataclass
+@ProcessorStepRegistry.register("sfp_action_trajectory")
+class ActionTrajectoryProcessorStep(ProcessorStep):
+    """Train on [a[t-1], a[t], ...]. Reset to zero or the initial measured pose."""
+
+    n_obs_steps: int
+    horizon: int
+    action_dim: int
+    reset_from_state: bool = False
+
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        result = transition.copy()
+        state = result[TransitionKey.OBSERVATION][OBS_STATE]
+        if state.ndim not in (2, 3) or (state.ndim == 3 and state.shape[1] != self.n_obs_steps):
+            raise ValueError("Action imitation expects only observation history")
+        comp = dict(result.get(TransitionKey.COMPLEMENTARY_DATA) or {})
+        action = result.get(TransitionKey.ACTION)
+        current = state[:, -1] if state.ndim == 3 else state
+        reset = current if self.reset_from_state else state.new_zeros((state.shape[0], self.action_dim))
+        if action is None:
+            # Normalize the reset command with exactly the checkpoint's action stats.
+            result[TransitionKey.ACTION] = reset.clone()
+            comp[USE_LAST_ACTION] = True
+        elif action.ndim == 3:
+            if action.shape[1:] != (self.horizon, self.action_dim):
+                raise ValueError("Unexpected SFP action window")
+            pad = comp.get("action_is_pad")
+            valid = torch.ones(action.shape[:2], dtype=torch.bool, device=action.device)
+            if pad is not None:
+                valid = ~pad.bool()
+                # LeRobot repeats a[0] on left padding. Replace it before normalization.
+                action = action.clone()
+                action[:, 0] = torch.where(valid[:, :1], action[:, 0], reset)
+                result[TransitionKey.ACTION] = action
+                valid[:, 0] = True
+            comp[VALID_INTERVALS] = valid[:, :-1] & valid[:, 1:]
+        elif action.shape != (state.shape[0], self.action_dim):
+            raise ValueError("Expected one previous command per observation")
+        # A rank-two action is optional feedback of the command actually executed.
+        result[TransitionKey.COMPLEMENTARY_DATA] = comp
+        return result
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            "n_obs_steps": self.n_obs_steps,
+            "horizon": self.horizon,
+            "action_dim": self.action_dim,
+            "reset_from_state": self.reset_from_state,
+        }
+
+    def transform_features(self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]) -> dict:
+        return features
+
+
+@dataclass
 @ProcessorStepRegistry.register("sfp_normalized_anchor")
 class NormalizedAnchorProcessorStep(ProcessorStep):
     def __call__(self, transition: EnvTransition) -> EnvTransition:
@@ -101,14 +156,25 @@ def make_streaming_flow_matching_pre_post_processors(
     if dataset_meta is not None:
         config.set_dataset_feature_metadata(dataset_meta.features)
     if dataset_stats is None:
-        raise ValueError("SFP processors require measured dataset statistics")
-    steps = make_default_policy_processor_steps(config, measured_action_stats(config, dataset_stats))
+        raise ValueError("SFP processors require dataset statistics")
+    if config.imitation == "action":
+        if not {"min", "max"} <= dataset_stats.get(ACTION, {}).keys():
+            raise ValueError("Recorded action min/max statistics are required for SFP")
+        trajectory_step = ActionTrajectoryProcessorStep(
+            config.n_obs_steps, config.horizon, config.action_feature.shape[0], config.action_reset_from_state
+        )
+    else:
+        dataset_stats = measured_action_stats(config, dataset_stats)
+        trajectory_step = MeasuredTrajectoryProcessorStep(
+            config.state_action_indices, config.n_obs_steps, config.horizon
+        )
+    steps = make_default_policy_processor_steps(config, dataset_stats)
     return make_policy_processor_pipelines(
         [
             steps.rename_observations,
             steps.add_batch_dim,
             steps.to_device,
-            MeasuredTrajectoryProcessorStep(config.state_action_indices, config.n_obs_steps, config.horizon),
+            trajectory_step,
             steps.normalize,
             NormalizedAnchorProcessorStep(),
         ],
@@ -122,6 +188,8 @@ def prepare_streaming_processor_kwargs(config: StreamingFlowMatchingConfig, kwar
     Importing this module also registers custom steps before loading a checkpoint
     in a new process, without forcing modeling imports into the policy registry.
     """
+    if config.imitation == "action":
+        return kwargs
     result = dict(kwargs)
     for key in ("preprocessor_overrides", "postprocessor_overrides"):
         if key in result:
