@@ -15,22 +15,24 @@ from lerobot.policies.streaming_flow_matching.modeling_streaming_flow_matching i
 )
 from lerobot.utils.random_utils import set_seed
 
-from .contract import CAMERAS, FPS, NAMES, REPO_ID, manifest, write_json
+from .contract import CAMERAS, FPS, LEGACY_NAMES, NAMES, REPO_ID, manifest, write_json
 from .control import Control
 from .environment import make_env, render_tick
 from .recording import EpisodeRecording
 
 
 def validate(cfg: Any, ds: LeRobotDatasetMetadata) -> None:
+    names = ds.features["action"]["names"]
     if (
-        ds.fps != FPS
-        or cfg.state_feature_names != NAMES
+        names not in (NAMES, LEGACY_NAMES)
+        or ds.fps != FPS
+        or cfg.state_feature_names != names
         or cfg.imitation != "action"
-        or cfg.action_feature_names != NAMES
+        or cfg.action_feature_names != names
         or not getattr(cfg, "action_reset_from_state", False)
         or any(
             ds.features[k]["names"] != fields or tuple(ds.features[k]["shape"]) != (len(fields),)
-            for k, fields in (("observation.state", NAMES), ("action", NAMES))
+            for k, fields in (("observation.state", names), ("action", names))
         )
         or tuple(cfg.image_features) != CAMERAS
         or tuple(ds.camera_keys) != CAMERAS
@@ -42,6 +44,19 @@ def validate(cfg: Any, ds: LeRobotDatasetMetadata) -> None:
         raise ValueError(
             "Checkpoint and dataset must match the mode, feature order, camera shapes and 20 Hz contract"
         )
+
+
+# Height of the nut center above the tabletop, in meters.
+LIFT_HEIGHT_M = 0.05
+
+
+def measure_stages(env: Any) -> tuple[float, bool]:
+    nut = env.nuts[env.nut_id]
+    gripper = env.robots[0].gripper
+    distance = env._gripper_to_target(gripper, nut.important_sites["handle"], "site", return_distance=True)
+    height = env.sim.data.body_xpos[env.obj_body_id[nut.name], 2] - env.table_offset[2]
+    lifted = height >= LIFT_HEIGHT_M and env._check_grasp(gripper, nut.contact_geoms)
+    return float(distance), bool(lifted)
 
 
 @torch.inference_mode()
@@ -59,6 +74,7 @@ def run_episode(
     policy.reset()
     pre.reset()
     post.reset()
+    min_distance, lifted = measure_stages(env)
     for step in range(1, steps + 1):
         start = time.perf_counter()
         action = post(policy.select_action(pre(control.frame(obs))))
@@ -66,11 +82,19 @@ def run_episode(
         obs, _, done, _ = env.step(command)
         if recording is not None:
             recording.capture()
+        distance, currently_lifted = measure_stages(env)
+        min_distance = min(min_distance, distance)
+        lifted = lifted or currently_lifted
         success = bool(env._check_success())
         if render:
             render_tick(env, start)
         if success or done or step == steps:
-            return {"steps": step, "success": success}
+            return {
+                "steps": step,
+                "min_gripper_handle_distance_m": min_distance,
+                "lifted": lifted,
+                "success": success,
+            }
     raise ValueError("Expected a positive step count")
 
 
@@ -116,14 +140,15 @@ def main() -> None:
         except FileExistsError:
             parser.error("--record-dir must be a new directory")
     set_seed(args.seed)
-    env = make_env(meta, args.max_steps, args.render, vision=True)
+    continuous = ds.features["action"]["names"] == NAMES
+    env = make_env(meta, args.max_steps, args.render, vision=True, continuous=continuous)
     results = []
     try:
         for i in range(args.episodes):
             seed = args.seed + i
             set_seed(seed)
             obs = env.reset()
-            control = Control(env, obs)
+            control = Control(env, obs, continuous=continuous)
             recording = None
             if args.record_dir is not None:
                 recording = EpisodeRecording(args.record_dir / f"episode_{i:04d}", env.sim)
@@ -141,9 +166,14 @@ def main() -> None:
         "action_space": "absolute",
         "model": args.model,
         "n_action_steps": policy.config.n_action_steps,
+        "mean_min_gripper_handle_distance_m": sum(r["min_gripper_handle_distance_m"] for r in results)
+        / len(results),
+        "lift_rate": sum(r["lifted"] for r in results) / len(results),
         "success_rate": sum(r["success"] for r in results) / len(results),
         "episodes": results,
     }
+    print(f"Mean minimum gripper-handle distance {report['mean_min_gripper_handle_distance_m']:.4f} m")
+    print(f"Lift rate {report['lift_rate']:.1%}")
     print(f"Success rate {report['success_rate']:.1%}")
     if args.output:
         write_json(args.output, report)

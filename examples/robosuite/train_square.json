@@ -1,0 +1,42 @@
+{
+  "dataset": {
+    "repo_id": "local/square_mh_open_fraction",
+    "root": "outputs/square_mh_open_fraction",
+    "image_transforms": {
+      "enable": true,
+      "max_num_transforms": 2,
+      "tfs": {
+        "exposure": {
+          "type": "ColorJitter",
+          "kwargs": {"brightness": [0.85, 1.15], "contrast": [0.85, 1.15]}
+        },
+        "sensor_noise": {"type": "GaussianNoise", "kwargs": {"std": [3, 10]}}
+      }
+    }
+  },
+  "policy": {
+    "type": "streaming_flow_matching",
+    "imitation": "action",
+    "action_reset_from_state": true,
+    "device": "cuda",
+    "variant": "deterministic",
+    "n_obs_steps": 2,
+    "horizon": 16,
+    "n_action_steps": 8,
+    "integration_steps_per_action": 1,
+    "resize_shape": [84, 84],
+    "sigma": 0.1,
+    "stabilizing_gain": 1,
+    "optimizer_lr": 0.0001,
+    "optimizer_weight_decay": 0.000001,
+    "scheduler_warmup_steps": 500,
+    "push_to_hub": false
+  },
+  "ema": {"enable": true, "power": 0.75},
+  "batch_size": 32,
+  "steps": 100000,
+  "save_freq": 5000,
+  "seed": 0,
+  "env_eval_freq": 0,
+  "output_dir": "outputs/sfp_square_open_fraction"
+}

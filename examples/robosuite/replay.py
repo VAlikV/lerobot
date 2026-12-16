@@ -47,11 +47,11 @@ def replay(args: argparse.Namespace) -> dict:
     data = ds.hf_dataset.with_format("numpy")
     first = data[rows.start]
     set_seed(args.seed)
-    env = make_env(meta, len(rows) - 1, args.render, vision=False)
+    env = make_env(meta, len(rows) - 1, args.render, vision=False, continuous=True)
     try:
         obs = reset_demo(env, first, meta, args.episode, args.source_hdf5)
-        control = Control(env, obs)
-        targets = AbsoluteTargets(meta)
+        control = Control(env, obs, continuous=True)
+        targets = AbsoluteTargets(meta, continuous=True)
         reference_state = State(first["observation.state"][-2:])
         actual = [env.robots[0]._joint_positions.copy()]
         desired = [first[JOINTS]]
@@ -62,13 +62,13 @@ def replay(args: argparse.Namespace) -> dict:
         for i in rows[1:]:
             start = time.perf_counter()
             row = data[i]
-            target = targets(previous, source_state(reference_state, previous))
+            target = targets(previous, source_state(reference_state, previous, continuous=True))
             command = control.command(target)
+            commands.append(int(np.sign(previous["action"][-1])))
             previous = row
             obs, _, done, _ = env.step(command)
             actual.append(env.robots[0]._joint_positions.copy())
             desired.append(row[JOINTS])
-            commands.append(int(np.sign(command[-1])))
             expected = row["observation.state"]
             angle = (
                 Rotation.from_quat(obs["robot0_eef_quat"]) * Rotation.from_quat(expected[3:7]).inv()

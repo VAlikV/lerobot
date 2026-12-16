@@ -3,11 +3,17 @@
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+# Square MH uses 20 Hz control and 2 ms Panda physics steps. Each step
+# changes the normalized actuator setpoint by 0.01 across a span of 2.
+FRACTION_STEP = 25 * 0.01 / 2
+
 
 class AbsoluteTargets:
     """One instance per demonstration. OSC holds the last goal for zero rotation delta."""
 
-    def __init__(self, meta: dict):
+    def __init__(self, meta: dict, *, continuous: bool = False):
+        self.continuous = continuous
+        self.open_fraction = 0.5  # Panda initializes normalized actuator commands at zero.
         cfg = meta["env_meta"]["env_kwargs"]["controller_configs"]
         self.lower = np.asarray(cfg["input_min"])
         self.upper = np.asarray(cfg["input_max"])
@@ -29,7 +35,11 @@ class AbsoluteTargets:
         angles = self.orientation.as_euler("xyz")
         self.rpy = angles + 2 * np.pi * np.round((reference - angles) / (2 * np.pi))
         arm = np.r_[xyz, self.rpy]
-        grip = -np.sign(action[-1]) if action[-1] else observation[-1]
+        if self.continuous:
+            self.open_fraction = np.clip(self.open_fraction - FRACTION_STEP * np.sign(action[-1]), 0, 1)
+            grip = self.open_fraction
+        else:
+            grip = -np.sign(action[-1]) if action[-1] else observation[-1]
         target = np.append(arm, grip).astype(np.float32)
         if not np.isfinite(target).all():
             raise ValueError("Non-finite absolute target")

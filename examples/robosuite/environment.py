@@ -12,13 +12,20 @@ import torch
 from .contract import CAMERAS, FPS, JOINTS
 
 
-def make_env(meta: dict, steps: int, render: bool, *, vision: bool) -> Any:
+def make_env(meta: dict, steps: int, render: bool, *, vision: bool, continuous: bool = False) -> Any:
     import robosuite
 
     if robosuite.__version__ != meta["render_robosuite_version"]:
         raise ValueError(f"Expected robosuite {meta['render_robosuite_version']}")
     kwargs = deepcopy(meta["env_meta"]["env_kwargs"])
     kwargs["controller_configs"]["control_delta"] = False
+    if continuous:
+        from robosuite.models.grippers import GRIPPER_MAPPING
+
+        from .gripper import FractionPandaGripper
+
+        GRIPPER_MAPPING["FractionPandaGripper"] = FractionPandaGripper
+        kwargs["gripper_types"] = "FractionPandaGripper"
     kwargs.update(
         has_renderer=render,
         has_offscreen_renderer=vision or render,

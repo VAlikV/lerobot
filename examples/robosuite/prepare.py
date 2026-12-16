@@ -72,10 +72,10 @@ def main() -> None:
                     return_uint8=True,
                 )
             state = State(ds.get_raw_item(rows.start)["observation.state"][-2:])
-            targets = AbsoluteTargets(meta)
+            targets = AbsoluteTargets(meta, continuous=True)
             for t, i in enumerate(rows):
                 row = ds.get_raw_item(i)
-                observation = source_state(state, row)
+                observation = source_state(state, row, continuous=True)
                 task = ds.meta.tasks.index[int(row["task_index"])]
                 out.add_frame(
                     {
@@ -93,6 +93,7 @@ def main() -> None:
         mode="cartesian",
         action_space="absolute",
         imitation="action",
+        gripper_representation="open_fraction",
         source_repo=SOURCE,
         source_revision=REVISION if not args.source_root else str(ds.root.resolve()),
         source_episodes=episodes,

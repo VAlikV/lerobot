@@ -13,8 +13,9 @@ REVISION = "5f5bc57155bb01d3479aa75a46f6e572afe8f92e"
 FPS = 20
 JOINTS = "robomimic.robot0_joint_pos"
 CAMERAS = ("observation.images.agentview", "observation.images.robot0_eye_in_hand")
-NAMES = [f"{name}.pos" for name in ("x", "y", "z", "roll", "pitch", "yaw", "gripper")]
-REPO_ID = "local/square_absolute_cartesian"
+LEGACY_NAMES = [f"{name}.pos" for name in ("x", "y", "z", "roll", "pitch", "yaw", "gripper")]
+NAMES = [*LEGACY_NAMES[:-1], "gripper.open_fraction"]
+REPO_ID = "local/square_mh_open_fraction"
 
 
 def manifest(root: Path) -> dict:
@@ -74,18 +75,19 @@ class State:
         if action[-1]:
             self.grip = -int(np.sign(float(action[-1])))
 
-    def encode(self, xyz: np.ndarray, quat: np.ndarray) -> np.ndarray:
+    def encode(self, xyz: np.ndarray, quat: np.ndarray, fingers: np.ndarray | None = None) -> np.ndarray:
         angles = Rotation.from_quat(quat).as_euler("xyz")
         self.rpy = angles + 2 * np.pi * np.round((self.rpy - angles) / (2 * np.pi))
-        result = np.r_[xyz, self.rpy, self.grip].astype(np.float32)
+        grip = self.grip if fingers is None else np.clip((fingers[0] - fingers[1]) / 0.08, 0, 1)
+        result = np.r_[xyz, self.rpy, grip].astype(np.float32)
         if result.shape != (len(NAMES),) or not np.isfinite(result).all():
             raise ValueError("Invalid measured state")
         return result
 
 
-def source_state(state: State, row: dict) -> np.ndarray:
+def source_state(state: State, row: dict, *, continuous: bool = False) -> np.ndarray:
     obs = np.asarray(row["observation.state"])
-    result = state.encode(obs[:3], obs[3:7])
+    result = state.encode(obs[:3], obs[3:7], obs[-2:] if continuous else None)
     state.observe_command(np.asarray(row["action"]))
     return result
 
