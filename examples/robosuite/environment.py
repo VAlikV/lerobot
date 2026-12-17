@@ -37,6 +37,19 @@ def make_env(meta: dict, steps: int, render: bool, *, vision: bool, continuous: 
     return robosuite.make(meta["env_meta"]["env_name"], **kwargs)
 
 
+def restore_frame(env: Any, row: dict) -> None:
+    """Place the Panda and active nut at their recorded poses without stepping physics."""
+    robot = env.robots[0]
+    data = env.sim.data
+    data.qpos[robot._ref_joint_pos_indexes] = row[JOINTS]
+    data.qvel[robot._ref_joint_vel_indexes] = row["robomimic.robot0_joint_vel"]
+    data.qpos[robot._ref_gripper_joint_pos_indexes] = row["observation.state"][-2:]
+    data.qvel[robot._ref_gripper_joint_vel_indexes] = row["robomimic.robot0_gripper_qvel"]
+    obj = np.asarray(row["robomimic.object"])
+    data.set_joint_qpos(env.nuts[env.nut_id].joints[0], obj[[0, 1, 2, 6, 3, 4, 5]])
+    env.sim.forward()
+
+
 def reset_demo(env: Any, first: dict, meta: dict, episode: int, hdf5: Path | None) -> dict:
     env.reset()
     if hdf5:
@@ -50,16 +63,9 @@ def reset_demo(env: Any, first: dict, meta: dict, episode: int, hdf5: Path | Non
             env.reset_from_xml_string(env.edit_model_xml(demo.attrs["model_file"]))
             env.sim.reset()
             env.sim.set_state_from_flattened(demo["states"][0])
+        env.sim.forward()
     else:
-        robot = env.robots[0]
-        data = env.sim.data
-        data.qpos[robot._ref_joint_pos_indexes] = first[JOINTS]
-        data.qvel[robot._ref_joint_vel_indexes] = first["robomimic.robot0_joint_vel"]
-        data.qpos[robot._ref_gripper_joint_pos_indexes] = first["observation.state"][-2:]
-        data.qvel[robot._ref_gripper_joint_vel_indexes] = first["robomimic.robot0_gripper_qvel"]
-        obj = np.asarray(first["robomimic.object"])
-        data.set_joint_qpos(env.nuts[env.nut_id].joints[0], obj[[0, 1, 2, 6, 3, 4, 5]])
-    env.sim.forward()
+        restore_frame(env, first)
     obs = env._get_observations(force_update=True)
     actual = np.r_[obs["robot0_eef_pos"], obs["robot0_eef_quat"], obs["robot0_gripper_qpos"]]
     expected = np.asarray(first["observation.state"])
@@ -74,12 +80,17 @@ def reset_demo(env: Any, first: dict, meta: dict, episode: int, hdf5: Path | Non
     return obs
 
 
-def images(env: Any) -> dict[str, torch.Tensor]:
-    result = {}
+def render_rgb(env: Any) -> dict[str, np.ndarray]:
+    """Render the policy cameras as upright CHW RGB uint8."""
+    frames = {}
     for key in CAMERAS:
         rgb = env.sim.render(camera_name=key.split(".")[-1], width=84, height=84)
-        result[key] = torch.from_numpy(rgb[::-1].copy()).permute(2, 0, 1).float().div_(255).unsqueeze(0)
-    return result
+        frames[key] = rgb[::-1].transpose(2, 0, 1).copy()
+    return frames
+
+
+def images(env: Any) -> dict[str, torch.Tensor]:
+    return {key: torch.from_numpy(rgb).float().div_(255).unsqueeze(0) for key, rgb in render_rgb(env).items()}
 
 
 def render_tick(env: Any, start: float) -> None:

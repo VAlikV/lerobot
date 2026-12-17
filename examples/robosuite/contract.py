@@ -35,9 +35,17 @@ def manifest(root: Path) -> dict:
     return data
 
 
-def open_source(root: Path | None, episodes: list[int] | None) -> LeRobotDataset:
+def open_source(
+    root: Path | None, episodes: list[int] | None, *, download_videos: bool = True
+) -> LeRobotDataset:
     ds = LeRobotDataset(
-        SOURCE, root=root, episodes=episodes, revision=REVISION, video_backend="pyav", return_uint8=True
+        SOURCE,
+        root=root,
+        episodes=episodes,
+        revision=REVISION,
+        download_videos=download_videos,
+        video_backend="pyav",
+        return_uint8=True,
     )
     expected = [
         f"robot0_{name}_{i}"

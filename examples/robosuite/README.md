@@ -1,11 +1,13 @@
 # Streaming Flow Policy
 
-This experiment uses a Panda robot in the `NutAssemblySquare` environment at 20 Hz. The SFP (Streaming Flow Policy) takes the robot's state and input from two 84×84 cameras to predict absolute Cartesian targets for the `OSC_POSE` controller (from the `robosuite` framework). This is a vision-based adaptation of the experiment described in the [SFP paper](https://proceedings.mlr.press/v305/jiang25a.html), where RoboMimic is evaluated using state-based inputs.
+This experiment uses Lerobot to describe and train policy; Robosuite to set-up environment in MuJoCo; datasets from Robomimic.
+
+Current set-up includes a Panda robot in the `NutAssemblySquare` environment at 20 Hz. The SFP (Streaming Flow Policy) takes the robot's state and input from two 84×84 cameras to predict absolute Cartesian targets for the `OSC_POSE` controller (from the `robosuite` framework). This is a vision-based adaptation of the experiment described in the [SFP paper](https://proceedings.mlr.press/v305/jiang25a.html), where RoboMimic is evaluated using state-based inputs.
 
 ## Data Preparation
 
 ```bash
-python -m examples.robosuite.prepare \
+MUJOCO_GL=egl python -m examples.robosuite.prepare \
 --output-root outputs/square_mh_open_fraction
 ```
 
@@ -13,7 +15,7 @@ By default, the converter reads a fixed revision of the [Square MH](https://hugg
 
 - **Observation at time step t:** Includes measured world-frame XYZ coordinates (in meters) and Euler angles (in radians), derived from the original end-effector (EEF) body quaternion. For consecutive frames, the angle representation is chosen to minimize the difference modulo 2π. The last coordinate, `gripper.open_fraction`, is the measured finger separation divided by 0.08 m and clipped to [0, 1].
 - **Action at time step t:** The converter clips and scales the first six components of the original command according to the `OSC_POSE` configuration. The world-frame position increment is added to the measured XYZ coordinates. The orientation increment—represented as a rotation vector—is left-multiplied by the measured EEF body rotation. If the angular increment is zero, the previous target orientation is maintained. The final output is recorded as XYZ coordinates and Euler angles, unwrapped relative to the previous target. The last action coordinate is the commanded opening at the end of this control interval (0 closed, 1 open). The converter reconstructs the Panda actuator setpoint from its initial 0.5 and the recorded command direction. Each 50 ms interval contains 25 physics steps of 0.005 opening fraction, with saturation at the limits. This preserves the closing force when an object blocks the fingers. SFP uses piecewise-linear interpolation between normalized action samples and the slope of each segment as its trajectory derivative.
-- **Cameras.** Raw video is decoded based on timestamps into RGB uint8 format and saved as images. The 84×84 resolution and the order `agentview`, `robot0_eye_in_hand` are preserved.
+- **Cameras.** Both cameras are rendered in robosuite with the same camera path as evaluation. At every frame the converter restores the recorded arm joints, finger joints, and square-nut pose from the low-dimensional data, then renders without stepping physics. The generated images are upright RGB uint8 at 84×84 and remain aligned with their original state and action row. This uses the evaluation scene and reconstructs the visible poses from the Hub fields.
 - **Episodes.** LeRobot records statistics and indices. The file `meta/robomimic.json` stores the mapping to the original episodes, along with the environment configuration.
 
 ## Training and assessment
@@ -31,7 +33,7 @@ MUJOCO_GL=egl python -m examples.robosuite.evaluate \
   --episodes 50 --max-steps 400 --seed 0 --output outputs/eval_square_open_fraction.json
 ```
 
-The Square training preset applies brightness and contrast jitter (0.85–1.15) and Gaussian sensor noise (standard deviation 3–10 on the 0–255 scale) to both camera histories at sample time. The dataset stores original frames and evaluation uses the simulator images directly.
+The Square training preset applies brightness and contrast jitter (0.85–1.15) and Gaussian sensor noise (standard deviation 3–10 on the 0–255 scale) to both camera histories at sample time. The dataset stores the rerendered frames and evaluation uses the simulator images directly.
 
 Display the window - `MUJOCO_GL=glx` and `--render`.
 
