@@ -107,6 +107,7 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=400)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--n-action-steps", type=int)
+    parser.add_argument("--integration-steps-per-action", type=int)
     parser.add_argument("--render", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--record-dir", type=Path, help="New directory for episode scene and pose traces")
@@ -126,6 +127,9 @@ def main() -> None:
     )
     if args.n_action_steps is not None:
         policy.config.n_action_steps = args.n_action_steps
+    if args.integration_steps_per_action is not None:
+        policy.config.integration_steps_per_action = args.integration_steps_per_action
+    if args.n_action_steps is not None or args.integration_steps_per_action is not None:
         policy.config.__post_init__()
     validate(policy.config, ds)
     policy.to(args.device).eval()
@@ -166,6 +170,7 @@ def main() -> None:
         "action_space": "absolute",
         "model": args.model,
         "n_action_steps": policy.config.n_action_steps,
+        "integration_steps_per_action": policy.config.integration_steps_per_action,
         "mean_min_gripper_handle_distance_m": sum(r["min_gripper_handle_distance_m"] for r in results)
         / len(results),
         "lift_rate": sum(r["lifted"] for r in results) / len(results),

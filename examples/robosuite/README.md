@@ -8,12 +8,12 @@ Current set-up includes a Panda robot in the `NutAssemblySquare` environment at 
 
 ```bash
 MUJOCO_GL=egl python -m examples.robosuite.prepare \
---output-root outputs/square_mh_open_fraction
+--output-root outputs/square_mh
 ```
 
 By default, the converter reads a fixed revision of the [Square MH](https://huggingface.co/datasets/kevin-ys-zhang/robomimic_square_mh) dataset. For a local version, use the `--source-root /path/to/snapshot` flag; for a test conversion, use `--episodes 0 1`.
 
-- **Observation at time step t:** Includes measured world-frame XYZ coordinates (in meters) and Euler angles (in radians), derived from the original end-effector (EEF) body quaternion. For consecutive frames, the angle representation is chosen to minimize the difference modulo 2π. The last coordinate, `gripper.open_fraction`, is the measured finger separation divided by 0.08 m and clipped to [0, 1].
+- **Observation at time step t:** Includes measured world-frame XYZ coordinates (in meters) and Euler angles (in radians), derived from the original end-effector (EEF) body quaternion. For consecutive frames, the angle representation is chosen to minimize the difference modulo 2π. The last coordinate, `gripper.open_fraction`, is a continuous gripper open fraction in [0, 1].
 - **Action at time step t:** The converter clips and scales the first six components of the original command according to the `OSC_POSE` configuration. The world-frame position increment is added to the measured XYZ coordinates. The orientation increment—represented as a rotation vector—is left-multiplied by the measured EEF body rotation. If the angular increment is zero, the previous target orientation is maintained. The final output is recorded as XYZ coordinates and Euler angles, unwrapped relative to the previous target. The last action coordinate is the commanded opening at the end of this control interval (0 closed, 1 open). The converter reconstructs the Panda actuator setpoint from its initial 0.5 and the recorded command direction. Each 50 ms interval contains 25 physics steps of 0.005 opening fraction, with saturation at the limits. This preserves the closing force when an object blocks the fingers. SFP uses piecewise-linear interpolation between normalized action samples and the slope of each segment as its trajectory derivative.
 - **Cameras.** Both cameras are rendered in robosuite with the same camera path as evaluation. At every frame the converter restores the recorded arm joints, finger joints, and square-nut pose from the low-dimensional data, then renders without stepping physics. The generated images are upright RGB uint8 at 84×84 and remain aligned with their original state and action row. This uses the evaluation scene and reconstructs the visible poses from the Hub fields.
 - **Episodes.** LeRobot records statistics and indices. The file `meta/robomimic.json` stores the mapping to the original episodes, along with the environment configuration.
@@ -25,17 +25,62 @@ Run from the LeRobot directory with the checkout on the Python path. Prepare the
 ```bash
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 python -c 'from lerobot.scripts.lerobot_train import main; main()' \
-  --config_path=examples/robosuite/train_square.json
+  --config_path=examples/robosuite/train_square.json \
+  > "logs/sfp_square-$(date +%Y%m%d-%H%M%S).log" 2>&1
 
 MUJOCO_GL=egl python -m examples.robosuite.evaluate \
   --dataset-root outputs/square_mh_open_fraction \
   --model outputs/sfp_square_open_fraction/checkpoints/last/pretrained_model_ema \
-  --episodes 50 --max-steps 400 --seed 0 --output outputs/eval_square_open_fraction.json
+  --episodes 50 --max-steps 800 --seed 0 --n-action-steps 8 \
+  --output outputs/eval_square.json --record-dir outputs/recordings
 ```
 
-The Square training preset applies brightness and contrast jitter (0.85–1.15) and Gaussian sensor noise (standard deviation 3–10 on the 0–255 scale) to both camera histories at sample time. The dataset stores the rerendered frames and evaluation uses the simulator images directly.
-
 Display the window - `MUJOCO_GL=glx` and `--render`.
+
+### Automated experiments
+
+After preparing the dataset, run the experiment script from the LeRobot directory:
+
+```bash
+python -m examples.robosuite.experiment outputs/exp2 \
+  --config examples/robosuite/train_square.json \
+  --checkpoints 50000 100000 \
+  --n-action-steps 4 6 8 \
+  --integration-steps-per-action 1 2 4 \
+  > /tmp/robosuite-exp2.log 2>&1
+```
+
+The script creates a new experiment directory, trains once, and evaluates every combination of
+the three lists (18 evaluations in this example). Use `last` to select the final checkpoint.
+Requested checkpoint steps must match the training configuration's `save_freq` or final `steps`.
+The script uses EMA weights when enabled by the training configuration.
+
+```text
+outputs/exp2/
+├── train.json                         # Training configuration used for the run
+├── train.log
+├── training/checkpoints/              # Policy weights and training state
+├── recordings/
+│   ├── eval.json                      # Five episodes, 800 steps maximum, seed 0
+│   ├── eval.log
+│   └── episodes/                     # Portable rollouts for playback
+└── evaluations/
+    ├── summary.csv                    # Metrics for all completed configurations
+    └── 050000_actions4_integration1/
+        ├── eval.json                  # 50 episodes, 800 steps maximum, seed 0
+        └── eval.log
+```
+
+The five recorded episodes use the final checkpoint by default, `n_action_steps=8`, and the
+training configuration's `integration_steps_per_action`. To record another checkpoint, pass
+`--record-checkpoint 50000`. Grid evaluations do not save rollout traces. The default grid is
+`--checkpoints last --n-action-steps 8 --integration-steps-per-action 1`.
+
+Play a recorded episode with:
+
+```bash
+python -m examples.robosuite.playback outputs/exp2/recordings/episodes/episode_0000
+```
 
 ### Stage metrics
 
